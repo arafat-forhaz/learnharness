@@ -1,0 +1,6 @@
+{
+  "name": "Anvil Guide — Model-Agnostic Coding Harness in Go",
+  "description": "An extensive, hands-on text-based course on building a model-agnostic AI coding agent harness from scratch using pure standard-library Go.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
