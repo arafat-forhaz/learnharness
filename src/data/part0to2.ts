@@ -7,10 +7,10 @@ export const PARTS_0_TO_2: CoursePart[] = [
     title: 'Go from Zero & The Anatomy of a Coding Harness',
     subtitle:
       'Separate the stateless language model from the harness loop, learn your first Go primitives, and build the runnable CLI skeleton.',
-    readTimeMinutes: 25,
+    readTimeMinutes: 35,
     artifactBuilt: 'Runnable `anvil` CLI skeleton with flag parsing and workspace directory inspection',
     refactorFate: 'Kept as the permanent `cmd/anvil` entrypoint throughout the entire course.',
-    goConcepts: ['go mod init', 'packages & imports', 'variables (:= vs var)', 'structs & slices', 'flag package', 'if err != nil'],
+    goConcepts: ['go mod init', 'packages & imports', 'variables (:= vs var)', 'structs & slices', 'flag package', 'os.Stat & os.ReadDir', 'if err != nil'],
     agentConcepts: ['Stateless LLM vs. Harness', 'Workspace root', 'Tool loop overview'],
     sections: [
       {
@@ -78,11 +78,11 @@ export const PARTS_0_TO_2: CoursePart[] = [
       },
       {
         id: 'go-crash-course',
-        title: '0.3 Go crash course: just enough to build',
+        title: '0.3 Go crash course: functions, errors, and CLI entrypoints',
         blocks: [
           {
             type: 'prose',
-            text: 'You do not need to read a 400-page Go textbook before writing code. Let’s cover the exact six primitives you need for Part 0 and Part 1.',
+            text: 'You do not need to read a 400-page Go textbook before writing code. Let’s cover the exact primitives you need for Part 0. First, look at how Go handles variables, slices, and explicit `(value, error)` returns:',
           },
           {
             type: 'code',
@@ -121,6 +121,36 @@ func main() {
 }`,
           },
           {
+            type: 'prose',
+            text: 'In real CLI programs, calling `os.Exit(1)` deep inside helper functions is an anti-pattern because `os.Exit` terminates the process immediately and skips any `defer` cleanup functions. Instead, Go CLIs keep `main()` as a three-line wrapper around a `run() error` function and print errors to `os.Stderr`:',
+          },
+          {
+            type: 'code',
+            language: 'go',
+            filename: 'cli_entrypoint_snippet.go',
+            caption: 'Idiomatic CLI pattern: main() handles exit codes while run() returns normal Go errors.',
+            code: `package main
+
+import (
+    "fmt"
+    "os"
+)
+
+func main() {
+    if err := run(); err != nil {
+        // Write errors to Stderr so Stdout stays clean for piped output
+        fmt.Fprintln(os.Stderr, "anvil:", err)
+        os.Exit(1)
+    }
+}
+
+func run() error {
+    // Any 'defer' calls placed inside run() are guaranteed to execute
+    // before main() calls os.Exit(1).
+    return nil
+}`,
+          },
+          {
             type: 'callout',
             kind: 'go-corner',
             title: 'Upper-case vs. Lower-case Visibility',
@@ -133,11 +163,11 @@ func main() {
       },
       {
         id: 'first-project-layout',
-        title: '0.4 Setting up the `anvil` workspace & CLI flags',
+        title: '0.4 Flags, path checks (`os.Stat`), and directory reads (`os.ReadDir`)',
         blocks: [
           {
             type: 'prose',
-            text: 'Create a directory named `anvil` anywhere on your machine and initialize a Go module. A Go module simply marks the root of your codebase so internal packages can import each other.',
+            text: 'Create a directory named `anvil` anywhere on your machine and initialize a Go module. A Go module simply marks the root of your codebase so internal packages can import each other:',
           },
           {
             type: 'code',
@@ -149,26 +179,76 @@ go mod init example.com/anvil`,
           },
           {
             type: 'prose',
-            text: 'Notice that `example.com/anvil` does not need to be a real website; it is just a unique namespace prefix for your local imports. Next, look at how Go’s standard `flag` package parses command-line options without any libraries:',
+            text: 'Notice that `example.com/anvil` does not need to be a real website; it is just a unique namespace prefix for your local imports. Next, look at how Go’s standard `flag` package parses command-line options and how `flag.Args()` reads leftover positional arguments (like `anvil "fix bug"` without typing `-prompt`):',
           },
           {
             type: 'code',
             language: 'go',
-            filename: 'main_flags_snippet.go',
-            caption: 'Illustrative snippet: defining CLI flags and normalizing the target directory.',
+            filename: 'flags_and_stat_snippet.go',
+            caption: 'Parsing flags, normalizing paths with filepath.Abs, and validating a directory with os.Stat.',
             code: `dirFlag := flag.String("dir", ".", "target workspace directory")
 promptFlag := flag.String("prompt", "", "task prompt for the agent")
+versionFlag := flag.Bool("version", false, "print version and exit")
 flag.Parse()
 
-// Convert "." into an absolute path like "/Users/you/project"
+if *versionFlag {
+    fmt.Println("anvil 0.1.0")
+    return nil
+}
+
+// Optional: fall back to positional arguments if -prompt wasn't passed
+prompt := *promptFlag
+if prompt == "" && flag.NArg() > 0 {
+    prompt = strings.Join(flag.Args(), " ")
+}
+
 absDir, err := filepath.Abs(*dirFlag)
 if err != nil {
     return fmt.Errorf("resolve workspace dir: %w", err)
+}
+
+info, err := os.Stat(absDir)
+if err != nil {
+    return fmt.Errorf("stat workspace %q: %w", absDir, err)
+}
+if !info.IsDir() {
+    return fmt.Errorf("workspace path %q is a file, expected directory", absDir)
 }`,
           },
           {
             type: 'prose',
-            text: 'Notice the asterisk in `*dirFlag`. `flag.String(...)` returns a **pointer** (`*string`) because `flag.Parse()` fills in the value later. Putting `*` in front dereferences the pointer to read the actual `string` inside.',
+            text: 'Notice the asterisk in `*dirFlag`. `flag.String(...)` returns a **pointer** (`*string`) because `flag.Parse()` fills in the value later. Putting `*` in front dereferences the pointer to read the actual `string` inside. Also notice `%w` in `fmt.Errorf`: `%w` wraps the underlying error so callers can inspect it later with `errors.Is`.',
+          },
+          {
+            type: 'prose',
+            text: 'Finally, for **Exercise 0.3**, here is how `os.ReadDir` and Go’s `for ... range` loop inspect the top-level contents of a folder:',
+          },
+          {
+            type: 'code',
+            language: 'go',
+            filename: 'readdir_snippet.go',
+            caption: 'Iterating over directory entries with os.ReadDir and skipping .git.',
+            code: `entries, err := os.ReadDir(absDir)
+if err != nil {
+    return fmt.Errorf("read directory: %w", err)
+}
+
+var files, dirs int
+for _, entry := range entries {
+    if entry.Name() == ".git" {
+        continue // Skip to next iteration
+    }
+    if entry.IsDir() {
+        dirs++
+    } else {
+        files++
+    }
+}
+fmt.Printf("workspace=%s files=%d dirs=%d\\n", absDir, files, dirs)`,
+          },
+          {
+            type: 'prose',
+            text: 'In `for _, entry := range entries`, `range` yields two values per iteration: `(index, element)`. Because we don’t need the numeric index here, Go lets us discard it using the blank identifier `_` (otherwise Go’s compiler forbids unused variables!).',
           },
         ],
       },
@@ -242,11 +322,11 @@ if err != nil {
     number: 1,
     title: 'Raw HTTP & Talking to Your First Model',
     subtitle:
-      'Skip vendor SDKs. Learn Go structs, JSON tags, and `net/http` to send a real prompt over HTTPS and parse the model’s reply and token counts.',
-    readTimeMinutes: 35,
+      'Skip vendor SDKs. Learn Go structs, JSON tags, `net/http`, env config, and piped stdin to send a real prompt over HTTPS and parse the model’s reply and token counts.',
+    readTimeMinutes: 45,
     artifactBuilt: 'Single-turn `ask` client talking to one OpenAI-compatible HTTP endpoint',
     refactorFate: 'Intentionally hardcoded to one endpoint—we will replace this direct caller with a `Provider` interface in Part 3.',
-    goConcepts: ['struct & JSON tags', 'encoding/json', 'net/http Client', 'context.WithTimeout', 'defer resp.Body.Close()', 'os.Getenv & io.ReadAll'],
+    goConcepts: ['struct & JSON tags', 'encoding/json', 'net/http Client', 'context.WithTimeout', 'defer resp.Body.Close()', 'os.Getenv & os.Stdin.Stat'],
     agentConcepts: ['LLM HTTP wire format', 'Auth headers', 'Token usage accounting', 'HTTP error payloads'],
     sections: [
       {
@@ -278,7 +358,7 @@ if err != nil {
             kind: 'temporary',
             title: 'Why We Hardcode One Provider Here (And Delete It Later)',
             body: [
-              'In Part 1, you will put this concrete request/response struct directly inside your `anvil` codebase and hardcode `BASE_URL` + `API_KEY` from environment variables.',
+              'In Part 1, you will put this concrete request/response struct directly inside your `anvil` codebase and read `ANVIL_BASE_URL` + `ANVIL_API_KEY` from environment variables.',
               'Why? Because wrestling with raw JSON serialization and HTTP error bodies on *one* real API gives you muscle memory for what actually crosses the network. In Part 3, once we compare Anthropic and Gemini side-by-side, we will delete this hardcoded caller and replace it with a clean `Provider` interface.',
             ],
           },
@@ -286,7 +366,7 @@ if err != nil {
       },
       {
         id: 'structs-and-json',
-        title: '1.2 Go structs and JSON struct tags',
+        title: '1.2 Go structs, JSON tags, and your first unit test',
         blocks: [
           {
             type: 'prose',
@@ -303,10 +383,16 @@ if err != nil {
 }
 
 type ChatRequest struct {
-    Model    string        \`json:"model"\`
-    Messages []ChatMessage \`json:"messages"\`
+    Model     string        \`json:"model"\`
+    Messages  []ChatMessage \`json:"messages"\`
     // omitempty skips sending the field if it is 0 / empty
-    MaxTokens int          \`json:"max_tokens,omitempty"\`
+    MaxTokens int           \`json:"max_tokens,omitempty"\`
+}
+
+type Usage struct {
+    PromptTokens     int \`json:"prompt_tokens"\`
+    CompletionTokens int \`json:"completion_tokens"\`
+    TotalTokens      int \`json:"total_tokens"\`
 }`,
           },
           {
@@ -318,19 +404,76 @@ type ChatRequest struct {
               'Whenever your JSON output is unexpectedly `{}` or missing fields, check capitalization first.',
             ],
           },
+          {
+            type: 'prose',
+            text: 'To test JSON marshaling and unmarshaling in **Exercise 1.1**, create a file ending in `_test.go` (for example `llm_client_test.go`). Go compiles `_test.go` files only when you run `go test`. Here is how a unit test verifies struct serialization without making any network call:',
+          },
+          {
+            type: 'code',
+            language: 'go',
+            filename: 'json_roundtrip_test_snippet.go',
+            caption: 'Testing json.Marshal and json.Unmarshal using Go raw string literals (backticks).',
+            code: `func TestChatJSON(t *testing.T) {
+    req := ChatRequest{
+        Model:    "gpt-4o-mini",
+        Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+    }
+    data, err := json.Marshal(req)
+    if err != nil {
+        t.Fatalf("marshal failed: %v", err)
+    }
+    if strings.Contains(string(data), "max_tokens") {
+        t.Fatalf("expected max_tokens to be omitted when 0, got %s", data)
+    }
+
+    sample := \`{"choices":[{"message":{"role":"assistant","content":"hello"}}],"usage":{"total_tokens":12}}\`
+    var parsed ChatResponse
+    if err := json.Unmarshal([]byte(sample), &parsed); err != nil {
+        t.Fatalf("unmarshal failed: %v", err)
+    }
+    if len(parsed.Choices) != 1 || parsed.Usage.TotalTokens != 12 {
+        t.Fatalf("unexpected parsed response: %+v", parsed)
+    }
+}`,
+          },
         ],
       },
       {
         id: 'net-http-discipline',
-        title: '1.3 Making production-safe HTTP calls with `net/http`',
+        title: '1.3 Environment config & production-safe `net/http` calls',
         blocks: [
           {
             type: 'prose',
-            text: 'A common mistake in Go tutorials is calling `http.Post(...)` directly. That uses `http.DefaultClient`, which has **no timeout**—meaning a stalled API server can hang your coding harness forever.',
+            text: 'Before making the HTTP call in **Exercise 1.2**, read configuration from environment variables using `os.Getenv` (which returns `""` if unset) and normalize the base URL so trailing slashes never produce `//chat/completions`:',
+          },
+          {
+            type: 'code',
+            language: 'go',
+            filename: 'env_config_snippet.go',
+            caption: 'Reading env vars with defaults and checking whether a target URL is local (no API key needed).',
+            code: `func envOrDefault(key, fallback string) string {
+    if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+        return v
+    }
+    return fallback
+}
+
+func isLocalURL(rawURL string) bool {
+    u, err := url.Parse(rawURL)
+    if err != nil {
+        return false
+    }
+    host := u.Hostname()
+    return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+// Usage:
+baseURL := strings.TrimRight(envOrDefault("ANVIL_BASE_URL", "http://localhost:11434/v1"), "/")
+endpoint := baseURL + "/chat/completions"`,
           },
           {
             type: 'prose',
-            text: 'Instead, always construct an `http.Client` with a timeout (or pass a `context.Context` with a deadline) and always close the response body with `defer resp.Body.Close()`. Here is the canonical pattern:',
+            text: 'A common mistake in Go tutorials is calling `http.Post(...)` directly. That uses `http.DefaultClient`, which has **no timeout**—meaning a stalled API server can hang your coding harness forever. Always construct an `http.Client` with a timeout, attach a `context.Context`, and close `resp.Body` with `defer`:',
           },
           {
             type: 'code',
@@ -347,7 +490,9 @@ if err != nil {
     return ChatResponse{}, fmt.Errorf("build request: %w", err)
 }
 req.Header.Set("Content-Type", "application/json")
-req.Header.Set("Authorization", "Bearer "+apiKey)
+if apiKey != "" {
+    req.Header.Set("Authorization", "Bearer "+apiKey)
+}
 
 client := &http.Client{Timeout: 60 * time.Second}
 resp, err := client.Do(req)
@@ -372,7 +517,7 @@ if resp.StatusCode < 200 || resp.StatusCode >= 300 {
       },
       {
         id: 'reading-responses-and-usage',
-        title: '1.4 Decoding choices & reading token usage',
+        title: '1.4 Decoding choices, Stdout vs. Stderr, and reading piped Stdin',
         blocks: [
           {
             type: 'prose',
@@ -402,6 +547,39 @@ if resp.StatusCode < 200 || resp.StatusCode >= 300 {
           {
             type: 'prose',
             text: 'Notice `choices` is a slice (`[]Choice`). Always verify `len(parsed.Choices) > 0` before accessing `parsed.Choices[0]`, otherwise a malformed or filtered response will crash your program with an index-out-of-range panic.',
+          },
+          {
+            type: 'prose',
+            text: 'For **Exercise 1.3** and **Exercise 1.4**, Unix CLI discipline matters: keep `os.Stdout` strictly for the model’s actual answer, write token counts to `os.Stderr`, and detect piped `os.Stdin` using `os.Stdin.Stat()` so running `anvil` interactively without a pipe never hangs:',
+          },
+          {
+            type: 'code',
+            language: 'go',
+            filename: 'stdio_pipes_snippet.go',
+            caption: 'Checking if os.Stdin is piped via ModeCharDevice and keeping diagnostics on os.Stderr.',
+            code: `func readPipedStdin() (string, error) {
+    stat, err := os.Stdin.Stat()
+    if err != nil {
+        return "", err
+    }
+    // ModeCharDevice is set when stdin is an interactive keyboard terminal.
+    // When it is NOT set (== 0), input is being piped or redirected from a file.
+    if stat.Mode()&os.ModeCharDevice != 0 {
+        return "", nil
+    }
+    raw, err := io.ReadAll(os.Stdin)
+    if err != nil {
+        return "", fmt.Errorf("read stdin: %w", err)
+    }
+    return strings.TrimSpace(string(raw)), nil
+}
+
+// Later, after receiving resp:
+fmt.Println(resp.Choices[0].Message.Content)
+if *verboseFlag {
+    fmt.Fprintf(os.Stderr, "tokens: in=%d out=%d total=%d\\n",
+        resp.Usage.PromptTokens, resp.Usage.CompletionTokens, resp.Usage.TotalTokens)
+}`,
           },
         ],
       },
@@ -493,11 +671,11 @@ if resp.StatusCode < 200 || resp.StatusCode >= 300 {
     number: 2,
     title: 'Naive Tool Parsing & Why Text Protocols Break',
     subtitle:
-      'Give the model its first superpower—reading a local file—using a prompt-engineered XML tag parser, then deliberately break it to understand why JSON Tool Calling exists.',
-    readTimeMinutes: 30,
+      'Give the model its first superpower—reading a local file—using a prompt-engineered XML tag parser, then deliberately break it with table-driven tests to see why JSON Tool Calling exists.',
+    readTimeMinutes: 35,
     artifactBuilt: 'Prompt-driven `<read_file>` tag parser (`parseToolTag`) + 1-step file reader',
     refactorFate: 'Intentionally deleted in Part 4 and replaced by native JSON Schema tool calling.',
-    goConcepts: ['strings.Cut & Index', 'raw string literals', 'os.ReadFile', 'testing.T unit tests', 'table-driven tests'],
+    goConcepts: ['strings.Cut & TrimSpace', 'raw string literals', 'os.ReadFile', 'testing.T', 'table-driven tests & t.Run'],
     agentConcepts: ['Prompt-based tool invocation', 'System prompt contracts', 'Fragility of unstructured text parsing'],
     sections: [
       {
@@ -526,7 +704,7 @@ Do not guess file contents. Wait for the file contents in the next message.`,
       },
       {
         id: 'parsing-in-go',
-        title: '2.2 String slicing & table-driven tests in Go',
+        title: '2.2 String slicing with `strings.Cut` & table-driven tests',
         blocks: [
           {
             type: 'prose',
@@ -545,34 +723,113 @@ Do not guess file contents. Wait for the file contents in the next message.`,
     }
     // Slice up to the closing quote
     path, _, found = strings.Cut(after, \`"\`)
-    if !found || strings.TrimSpace(path) == "" {
+    if !found {
+        return "", false
+    }
+    path = strings.TrimSpace(path)
+    if path == "" {
         return "", false
     }
     return path, true
 }`,
           },
           {
-            type: 'callout',
-            kind: 'go-corner',
-            title: 'Table-Driven Tests in Go (`*_test.go`)',
-            body: [
-              'Any file ending in `_test.go` is compiled only when you run `go test`. Instead of writing 10 separate `TestCase1`, `TestCase2` functions, Go developers put inputs and expected outputs in a slice of anonymous structs and loop over them with `t.Run`.',
-              'Once you learn table-driven tests, testing parsers and path sandboxes becomes effortless.',
-            ],
+            type: 'prose',
+            text: 'For **Exercise 2.2**, you will write a **table-driven test**—the gold standard testing pattern in Go. Instead of copying and pasting 8 separate `Test...` functions, define a slice of anonymous test-case structs and run each case with `t.Run`:',
+          },
+          {
+            type: 'code',
+            language: 'go',
+            filename: 'table_test_snippet.go',
+            caption: 'Idiomatic Go table-driven test structure using anonymous structs and t.Run.',
+            code: `func TestParseReadFileTag(t *testing.T) {
+    cases := []struct {
+        name     string
+        input    string
+        wantPath string
+        wantOK   bool
+    }{
+        {
+            name:     "clean tag",
+            input:    \`<read_file path="go.mod" />\`,
+            wantPath: "go.mod",
+            wantOK:   true,
+        },
+        {
+            name:     "empty path rejected",
+            input:    \`<read_file path="  " />\`,
+            wantPath: "",
+            wantOK:   false,
+        },
+        {
+            name:     "plain prose",
+            input:    "Here is the answer without calling tools.",
+            wantPath: "",
+            wantOK:   false,
+        },
+    }
+
+    for _, tc := range cases {
+        t.Run(tc.name, func(t *testing.T) {
+            gotPath, gotOK := parseReadFileTag(tc.input)
+            if gotOK != tc.wantOK || gotPath != tc.wantPath {
+                t.Fatalf("got (%q, %v), want (%q, %v)", gotPath, gotOK, tc.wantPath, tc.wantOK)
+            }
+        })
+    }
+}`,
           },
         ],
       },
       {
         id: 'why-this-breaks',
-        title: '2.3 Watching the naive protocol break in practice',
+        title: '2.3 Wiring the 2-turn read flow & watching text protocols break',
         blocks: [
           {
             type: 'prose',
-            text: 'Now for the crucial lesson. Try asking your Part 2 prototype: *"Show me an example of how `<read_file path="foo.go" />` works in Markdown."* Or imagine a file you are inspecting literally contains the string `<read_file path="example" />` inside a comment.',
+            text: 'In **Exercise 2.3**, when `parseReadFileTag` returns `ok == true`, you read the file with `os.ReadFile`, append the assistant’s tag reply and the file contents (or error!) to your `messages` slice, and issue one follow-up call:',
+          },
+          {
+            type: 'code',
+            language: 'go',
+            filename: 'two_turn_read_snippet.go',
+            caption: 'Maintaining alternating assistant/user turns and returning disk errors as text observations.',
+            code: `messages := []ChatMessage{
+    {Role: "system", Content: systemPrompt},
+    {Role: "user", Content: userPrompt},
+}
+
+reply, usage1, err := askMessages(ctx, cfg, messages)
+if err != nil {
+    return err
+}
+
+if path, ok := parseReadFileTag(reply); ok {
+    fullPath := filepath.Join(absDir, path)
+    data, readErr := os.ReadFile(fullPath)
+
+    var observation string
+    if readErr != nil {
+        // Don't crash! Let the model see why the read failed.
+        observation = fmt.Sprintf("Error reading %s: %v", path, readErr)
+    } else {
+        observation = fmt.Sprintf("Contents of %s:\\n%s", path, string(data))
+    }
+
+    messages = append(messages,
+        ChatMessage{Role: "assistant", Content: reply},
+        ChatMessage{Role: "user", Content: observation},
+    )
+    reply, _, err = askMessages(ctx, cfg, messages)
+    if err != nil {
+        return err
+    }
+}
+fmt.Println(reply)`,
           },
           {
             type: 'prose',
-            text: 'Your `strings.Cut` parser cannot tell the difference between **talking about** a tag and **invoking** a tool! Even worse, models frequently wrap tags in Markdown code fences, use single quotes instead of double quotes, or hallucinate extra attributes like `line="10"`.',
+            text: 'Now try breaking your own parser! What happens if the model tries to explain the syntax in Markdown (` ```xml\n<read_file path="example.go" />\n``` `) or uses single quotes (`path=\'go.mod\'`)? Your `strings.Cut` parser cannot distinguish **mentioning** a tag in prose from **invoking** a tool.',
           },
           {
             type: 'callout',

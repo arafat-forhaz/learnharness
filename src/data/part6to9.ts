@@ -7,10 +7,10 @@ export const PARTS_6_TO_9: CoursePart[] = [
     title: 'Streaming Responses (SSE) & Responsive Terminal UX',
     subtitle:
       'Eliminate 20-second blank terminal waits. Parse Server-Sent Events in pure Go, reassemble fragmented tool-call JSON deltas, and handle Ctrl+C cleanly.',
-    readTimeMinutes: 35,
+    readTimeMinutes: 45,
     artifactBuilt: 'Streaming `StreamComplete` method on `provider.Client` + Ctrl+C signal cancellation',
     refactorFate: 'Upgrades Part 3’s blocking `Complete` method; becomes the primary interactive UX of `anvil`.',
-    goConcepts: ['bufio.Scanner', 'streaming io.Reader', 'callback closures (onDelta)', 'signal.NotifyContext', 'os.Interrupt'],
+    goConcepts: ['bufio.Scanner', 'streaming io.Reader', 'strings.Builder & map[int]', 'signal.NotifyContext', 'os.Interrupt & context.Canceled'],
     agentConcepts: ['Server-Sent Events (SSE)', 'Incremental tool-call delta reassembly', 'Graceful stream interruption'],
     sections: [
       {
@@ -19,13 +19,13 @@ export const PARTS_6_TO_9: CoursePart[] = [
         blocks: [
           {
             type: 'prose',
-            text: 'When you add `"stream": true` to an OpenAI or Anthropic request, the server keeps the HTTP response open and writes tiny `data: {...}` lines as tokens are generated, separated by blank lines:',
+            text: 'When you add `"stream": true` to an OpenAI or Anthropic request, the server keeps the HTTP response open and writes tiny event blocks separated by blank lines (`\\n\\n`). Compare OpenAI’s format against Anthropic’s named-event format:',
           },
           {
             type: 'code',
             language: 'text',
             filename: 'sse_stream_wire.txt',
-            caption: 'Raw HTTP response stream for text and incremental tool-call fragments.',
+            caption: 'OpenAI sends data-only SSE lines; tool arguments arrive split across multiple chunks.',
             code: `data: {"choices":[{"delta":{"content":"Let me "}}]}
 
 data: {"choices":[{"delta":{"content":"check main.go."}}]}
@@ -39,50 +39,156 @@ data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ma
 data: [DONE]`,
           },
           {
+            type: 'code',
+            language: 'text',
+            filename: 'anthropic_sse_wire.txt',
+            caption: 'Anthropic pairs an event: header with each data: line.',
+            code: `event: content_block_start
+data: {"index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file","input":{}}}
+
+event: content_block_delta
+data: {"index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"path\\":\\"main.go\\"}"}}
+
+event: message_delta
+data: {"delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":18}}`,
+          },
+          {
             type: 'prose',
-            text: 'Notice something critical in lines 5–9 above: **the model does not wait until a full JSON argument object is valid before streaming it**. It streams `"{\\"path\\":\\""` in one chunk and `"main.go\\"}"` in the next! You MUST accumulate those fragments by `index` and only parse/execute the tool once `[DONE]` (or `stop_reason`) arrives.',
+            text: 'Notice something critical in both streams: **the model does not wait until a full JSON argument object is valid before streaming it**. It streams `"{\\"path\\":\\""` in one chunk and `"main.go\\"}"` in the next! You MUST accumulate those fragments by `index` and only parse/execute the tool once the stream finishes.',
           },
         ],
       },
       {
         id: 'bufio-scanner-sse',
-        title: '6.2 Parsing SSE streams with `bufio.Scanner`',
+        title: '6.2 Writing a reusable `ReadSSE` scanner in pure Go',
         blocks: [
           {
             type: 'prose',
-            text: 'Go’s `bufio.Scanner` reads `resp.Body` line-by-line as bytes arrive over TCP—zero third-party SSE library needed. Just remember to raise `scanner.Buffer` above its default 64 KB cap in case a single chunk carries a huge tool payload:',
+            text: 'Go’s `bufio.Scanner` reads `resp.Body` line-by-line as bytes arrive over TCP—zero third-party SSE library needed. For **Exercise 6.1**, an SSE event ends at an empty line (or EOF). Notice how capturing `event:` and joining `data:` lines handles OpenAI, Anthropic, and Gemini (`?alt=sse`) with one helper:',
           },
           {
             type: 'code',
             language: 'go',
             filename: 'internal/provider/sse_snippet.go',
-            caption: 'Reading data: lines incrementally and checking scanner.Err() after the loop.',
-            code: `scanner := bufio.NewScanner(resp.Body)
-scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024) // Up to 4 MB per line
+            caption: 'Reusable SSE line scanner supporting event: headers, multi-line data:, comments, and EOF flush.',
+            code: `func ReadSSE(ctx context.Context, r io.Reader, onEvent func(event, data string) error) error {
+    scanner := bufio.NewScanner(r)
+    // Raise max line size from 64 KB to 4 MB for large tool chunks
+    scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
-for scanner.Scan() {
-    line := scanner.Text()
-    if !strings.HasPrefix(line, "data:") {
-        continue // Ignore empty separator lines and "event:" lines or parse event: if needed
+    var eventName string
+    var dataLines []string
+
+    flush := func() error {
+        if len(dataLines) == 0 {
+            eventName = ""
+            return nil
+        }
+        err := onEvent(eventName, strings.Join(dataLines, "\\n"))
+        eventName = ""
+        dataLines = dataLines[:0] // Reuse backing slice capacity
+        return err
     }
-    payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-    if payload == "[DONE]" {
-        break
+
+    for scanner.Scan() {
+        if err := ctx.Err(); err != nil {
+            return err
+        }
+        line := strings.TrimRight(scanner.Text(), "\\r")
+        if line == "" {
+            if err := flush(); err != nil {
+                return err
+            }
+            continue
+        }
+        if strings.HasPrefix(line, ":") {
+            continue // SSE comment / keep-alive ping
+        }
+        if rest, ok := strings.CutPrefix(line, "event:"); ok {
+            eventName = strings.TrimSpace(rest)
+        } else if rest, ok := strings.CutPrefix(line, "data:"); ok {
+            dataLines = append(dataLines, strings.TrimSpace(rest))
+        }
     }
-    // Unmarshal chunk, invoke onDelta(text), or append tool_call argument fragments
-}
-if err := scanner.Err(); err != nil {
-    return Response{}, fmt.Errorf("read stream: %w", err)
+    if err := scanner.Err(); err != nil {
+        return fmt.Errorf("read sse stream: %w", err)
+    }
+    return flush() // Flush final event if stream closed without trailing blank line
 }`,
           },
+        ],
+      },
+      {
+        id: 'tool-delta-reassembly',
+        title: '6.3 Reassembling interleaved tool calls & graceful `Ctrl+C`',
+        blocks: [
           {
-            type: 'callout',
-            kind: 'go-corner',
-            title: 'Graceful Ctrl+C with `signal.NotifyContext`',
-            body: [
-              'If a model goes off track or a shell command hangs, pressing `Ctrl+C` should cancel the active HTTP stream or child process immediately rather than waiting 60 seconds.',
-              'Wrapping your root context in `ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)` propagates cancellation automatically into `http.NewRequestWithContext` AND `exec.CommandContext`!',
-            ],
+            type: 'prose',
+            text: 'For **Exercise 6.2**, a model might stream two parallel tool calls at once (`index: 0` and `index: 1`) interleaved across chunks. Keep a `map[int]*toolBuilder` keyed by `index`, append each argument fragment to a `strings.Builder`, and sort the keys at the end so tool execution order stays intact:',
+          },
+          {
+            type: 'code',
+            language: 'go',
+            filename: 'internal/provider/delta_builder_snippet.go',
+            caption: 'Accumulating streamed tool-call fragments safely by index.',
+            code: `type toolBuilder struct {
+    id   string
+    name string
+    args strings.Builder
+}
+
+builders := make(map[int]*toolBuilder)
+
+// Inside onEvent for each delta chunk:
+for _, dtc := range chunk.Choices[0].Delta.ToolCalls {
+    b := builders[dtc.Index]
+    if b == nil {
+        b = &toolBuilder{}
+        builders[dtc.Index] = b
+    }
+    if dtc.ID != "" {
+        b.id = dtc.ID
+    }
+    if dtc.Function.Name != "" {
+        b.name = dtc.Function.Name
+    }
+    b.args.WriteString(dtc.Function.Arguments)
+}
+
+// After ReadSSE finishes, sort keys 0, 1, 2... to build []ToolCall`,
+          },
+          {
+            type: 'prose',
+            text: 'Notice also a neat trick for **Exercise 6.2**: once `StreamComplete` works, your blocking `Complete(ctx, req)` method can simply call `StreamComplete(ctx, req, nil)`! Zero duplicated HTTP code.',
+          },
+          {
+            type: 'prose',
+            text: 'Finally, for **Exercise 6.3**, wrapping your root context in `signal.NotifyContext` lets `Ctrl+C` cancel an active HTTP stream or a runaway `exec.CommandContext` immediately:',
+          },
+          {
+            type: 'code',
+            language: 'go',
+            filename: 'signal_stream_snippet.go',
+            caption: 'Canceling streams cleanly on Ctrl+C and writing tokens without extra buffering.',
+            code: `// In main.go run():
+ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+defer stop()
+
+err := agent.Run(ctx, client, registry, cfg, prompt)
+if errors.Is(err, context.Canceled) {
+    fmt.Fprintln(os.Stderr, "\\ninterrupted by user")
+    return nil
+}
+
+// Inside agent.Run():
+streamedText := false
+resp, err := client.StreamComplete(ctx, req, func(delta string) {
+    streamedText = true
+    os.Stdout.WriteString(delta) // Immediate unbuffered write to terminal
+})
+if streamedText {
+    os.Stdout.WriteString("\\n") // End line cleanly before stderr tool logs
+}`,
           },
         ],
       },
@@ -153,48 +259,68 @@ if err := scanner.Err(); err != nil {
     number: 7,
     title: 'Context Windows, Token Budgets & Compaction',
     subtitle:
-      'Prevent long coding sessions from overflowing context limits or breaking API invariants. Build head-tail truncation, invariant-safe pruning, and session persistence.',
-    readTimeMinutes: 35,
+      'Prevent long coding sessions from overflowing context limits or breaking API invariants. Build head-tail truncation, invariant-safe pruning, and JSONL session persistence.',
+    readTimeMinutes: 45,
     artifactBuilt: '`internal/contextmgr` budget tracker, smart output truncation, compactor, and JSONL session save/resume',
     refactorFate: 'Plugs directly into `internal/agent/loop.go` to protect long multi-file coding runs.',
-    goConcepts: ['slice trimming & cloning', 'head/tail string slicing', 'JSONL (line-delimited JSON)', 'token estimation heuristics'],
+    goConcepts: ['utf8.RuneStart slicing', 'slice partitioning & cloning', 'JSONL (json.NewEncoder / Scanner)', 'os.OpenFile append flags'],
     agentConcepts: ['Context window exhaustion', 'Tool-pair invariants', 'Conversation compaction', 'Session persistence'],
     sections: [
       {
         id: 'why-sessions-blow-up',
-        title: '7.1 Why coding agents get stupider (or crash) after 15 turns',
+        title: '7.1 Layer 1: Head-tail output truncation & UTF-8 safety',
         blocks: [
           {
             type: 'prose',
-            text: 'In a coding harness, 80% of tokens are not your prompt—they are **tool outputs**. One careless `grep_search` or reading a minified JSON file can dump 40,000 tokens into `history` in a single step, blowing past the model’s context limit or degrading reasoning quality.',
+            text: 'In a coding harness, 80% of tokens are not your prompt—they are **tool outputs**. One careless `grep_search` or reading a minified JS bundle can dump 40,000 tokens into `history` in a single step, blowing past the model’s context limit.',
           },
           {
             type: 'prose',
-            text: 'You need three layers of defense:',
+            text: 'Simply keeping the *first* N characters throws away test failure summaries (which print at the bottom!). Keeping both the **head** and **tail** preserves compiler errors at the top AND test summaries at the bottom. For **Exercise 7.1**, watch out for the single-line 50 KB minified file edge case—slicing arbitrary bytes can split a multi-byte UTF-8 character unless you align using `utf8.RuneStart`:',
           },
           {
-            type: 'list',
-            ordered: true,
-            items: [
-              {
-                title: 'Layer 1 — Tool Output Truncation',
-                body: 'Cap every tool output *before* it enters `history`. Keep the **head** (first N lines) and **tail** (last M lines, where test failures and stack traces usually live!), inserting a marker explaining how many lines were omitted.',
-              },
-              {
-                title: 'Layer 2 — Pair-Safe History Compaction',
-                body: 'When estimated tokens cross ~75% of the model’s context budget, compact older turns into a concise summary while keeping the system prompt and recent turns intact.',
-              },
-              {
-                title: 'Layer 3 — Session Persistence (JSONL)',
-                body: 'Write every turn as one JSON line to `.anvil/sessions/<id>.jsonl` so you can resume interrupted tasks with `-resume <id>`.',
-              },
-            ],
+            type: 'code',
+            language: 'go',
+            filename: 'internal/contextmgr/truncate_snippet.go',
+            caption: 'Head-tail line truncation plus UTF-8-safe byte fallback for huge single lines.',
+            code: `func TruncateOutput(text string, maxLines, maxBytes int) string {
+    lines := strings.Split(text, "\\n")
+    if len(lines) <= maxLines && len(text) <= maxBytes {
+        return text
+    }
+
+    // Step 1: Line-based head + tail when line count exceeds maxLines
+    if len(lines) > maxLines && maxLines >= 2 {
+        headCount := maxLines / 2
+        tailCount := maxLines - headCount
+        omitted := len(lines) - headCount - tailCount
+        head := strings.Join(lines[:headCount], "\\n")
+        tail := strings.Join(lines[len(lines)-tailCount:], "\\n")
+        text = fmt.Sprintf("%s\\n... [truncated %d lines] ...\\n%s", head, omitted, tail)
+    }
+
+    // Step 2: Byte-based cap (handles giant single-line files safely)
+    if len(text) > maxBytes && maxBytes > 64 {
+        half := (maxBytes - 48) / 2
+        headEnd := half
+        for headEnd > 0 && !utf8.RuneStart(text[headEnd]) {
+            headEnd-- // Step backward so we don't slice mid-UTF-8 character
+        }
+        tailStart := len(text) - half
+        for tailStart < len(text) && !utf8.RuneStart(text[tailStart]) {
+            tailStart++ // Step forward to valid rune boundary
+        }
+        dropped := tailStart - headEnd
+        return fmt.Sprintf("%s\\n... [truncated %d bytes] ...\\n%s", text[:headEnd], dropped, text[tailStart:])
+    }
+    return text
+}`,
           },
         ],
       },
       {
         id: 'tool-pair-invariant',
-        title: '7.2 The fatal mistake when trimming message history',
+        title: '7.2 Layer 2: Pair-safe turn grouping & compaction',
         blocks: [
           {
             type: 'callout',
@@ -202,16 +328,19 @@ if err := scanner.Err(); err != nil {
             title: 'Never Orphan a `tool_result` from Its `tool_call`!',
             body: [
               'Suppose you naively slice `history = history[len(history)-6:]` to shrink context. If index `-6` happens to land on a `RoleTool` message whose parent `RoleAssistant` message (carrying `ToolCalls`) was at index `-7`, **OpenAI, Anthropic, and Gemini will all reject the request with HTTP 400**!',
-              'An `assistant` message with `ToolCalls` and all its immediately following `RoleTool` responses form an **atomic group**. When pruning or compacting old turns, always advance the cut boundary to the next `RoleUser` turn or complete atomic group.',
+              'An `assistant` message with `ToolCalls` and all its immediately following `RoleTool` responses form an **atomic group**.',
             ],
+          },
+          {
+            type: 'prose',
+            text: 'For **Exercise 7.2**, first partition `[]provider.Message` into atomic `[]TurnGroup` slices before deciding what to summarize and what to keep verbatim:',
           },
           {
             type: 'code',
             language: 'go',
-            filename: 'internal/contextmgr/prune_snippet.go',
-            caption: 'Grouping turns atomically before dropping or summarizing older messages.',
-            code: `// Group messages so an AssistantToolCall + its RoleTool replies stay glued together
-type TurnGroup []provider.Message
+            filename: 'internal/contextmgr/compact_snippet.go',
+            caption: 'Token estimation and atomic turn partitioning so tool_call + tool_result pairs stay glued.',
+            code: `type TurnGroup []provider.Message
 
 func EstimateTokens(msgs []provider.Message) int {
     chars := 0
@@ -222,6 +351,82 @@ func EstimateTokens(msgs []provider.Message) int {
         }
     }
     return chars / 4 // Fast ~4 chars/token English+code heuristic
+}
+
+func PartitionTurns(msgs []provider.Message) []TurnGroup {
+    var groups []TurnGroup
+    for i := 0; i < len(msgs); {
+        if msgs[i].Role == provider.RoleAssistant && len(msgs[i].ToolCalls) > 0 {
+            end := i + 1
+            // Absorb all immediately following RoleTool replies into this atomic group
+            for end < len(msgs) && msgs[end].Role == provider.RoleTool {
+                end++
+            }
+            groups = append(groups, msgs[i:end])
+            i = end
+            continue
+        }
+        groups = append(groups, msgs[i:i+1])
+        i++
+    }
+    return groups
+}`,
+          },
+          {
+            type: 'prose',
+            text: 'Once partitioned, if `len(groups) <= keepRecent` (e.g. 4), there’s nothing older to compact. Otherwise, flatten `groups[:len(groups)-keepRecent]` into a readable transcript string, ask `client.Complete` to summarize decisions/files/errors in ~8 bullet points, and return `[RoleUser{Text: "[Prior conversation summary]\\n" + summary}, recentMessages...]`.',
+          },
+        ],
+      },
+      {
+        id: 'session-jsonl',
+        title: '7.3 Layer 3: Crash-safe JSONL session persistence',
+        blocks: [
+          {
+            type: 'prose',
+            text: 'For **Exercise 7.3**, JSONL (one JSON object per line) beats saving one giant JSON array because you can append a new turn with `os.O_APPEND` without rewriting the whole file—and if the process crashes mid-write, earlier turns remain valid:',
+          },
+          {
+            type: 'code',
+            language: 'go',
+            filename: 'internal/contextmgr/session_snippet.go',
+            caption: 'Appending messages as JSONL and tolerating blank or truncated trailing lines on reload.',
+            code: `func AppendMessage(path string, msg provider.Message) error {
+    if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+        return err
+    }
+    f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+    if err != nil {
+        return err
+    }
+    defer f.Close()
+    // json.NewEncoder(f).Encode automatically appends a trailing '\\n'
+    return json.NewEncoder(f).Encode(msg)
+}
+
+func LoadSession(path string) ([]provider.Message, error) {
+    f, err := os.Open(path)
+    if err != nil {
+        return nil, err
+    }
+    defer f.Close()
+
+    var msgs []provider.Message
+    scanner := bufio.NewScanner(f)
+    scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+    for scanner.Scan() {
+        line := strings.TrimSpace(scanner.Text())
+        if line == "" {
+            continue
+        }
+        var m provider.Message
+        if err := json.Unmarshal([]byte(line), &m); err != nil {
+            // Optionally ignore a partial final line from a hard crash
+            continue
+        }
+        msgs = append(msgs, m)
+    }
+    return msgs, scanner.Err()
 }`,
           },
         ],
@@ -293,15 +498,15 @@ func EstimateTokens(msgs []provider.Message) int {
     title: 'Project Awareness, `AGENTS.md` & Prompt Craft',
     subtitle:
       'Turn a generic tool loop into a sharp coding harness: inject a `.gitignore`-aware repo map, load repo `AGENTS.md` rules, embed prompts with `//go:embed`, and preview unified diffs.',
-    readTimeMinutes: 30,
+    readTimeMinutes: 40,
     artifactBuilt: '`internal/prompt` embedded prompt templates + repo map + `AGENTS.md` loader + pre-edit diff preview',
     refactorFate: 'Finalizes the intelligence & developer UX layer of `anvil`.',
-    goConcepts: ['//go:embed directive', 'embed.FS', 'filepath.WalkDir & .gitignore matching', 'line diff rendering'],
+    goConcepts: ['//go:embed directive', 'filepath.Match & .gitignore', 'runtime.GOOS', 'os.ErrNotExist', 'ModeCharDevice ANSI colors'],
     agentConcepts: ['Repo map injection', 'Repository instruction files (AGENTS.md)', 'Verification-first system prompts'],
     sections: [
       {
         id: 'why-prompts-matter',
-        title: '8.1 What separates a mediocre harness from a great one',
+        title: '8.1 Embedded system prompts, `AGENTS.md`, and `runtime.GOOS`',
         blocks: [
           {
             type: 'prose',
@@ -309,27 +514,63 @@ func EstimateTokens(msgs []provider.Message) int {
           },
           {
             type: 'prose',
-            text: 'If you drop an agent cold into a 200-file repository, it wastes 3–4 turns just running `list_files` to figure out the stack. If instead your harness automatically injects a compact **repo map** (top ~80 file paths), detects `go.mod` / `package.json`, and loads any `AGENTS.md` file in the project root, the agent starts turn 1 already oriented.',
+            text: 'Instead of scattering giant prompt strings inside `.go` files, store your base prompt in `internal/prompt/system_base.txt` and bake it right into the binary at compile time with `//go:embed`:',
+          },
+          {
+            type: 'code',
+            language: 'text',
+            filename: 'internal/prompt/system_base.txt',
+            caption: 'Example concise, verification-first base prompt (under ~30 lines).',
+            code: `You are anvil, a precise coding assistant working in a local repository.
+Rules:
+1. Inspect files with read_file or grep_search before proposing edits. Never guess symbols or line contents.
+2. Prefer surgical edit_file changes over full write_file rewrites.
+3. After modifying code, run the project's tests or build command via run_command to verify your fix.
+4. If a tool returns an error, diagnose why and adjust rather than repeating the exact same call.
+5. Keep final explanations concise and cite only file paths and test outputs you directly observed.`,
           },
           {
             type: 'code',
             language: 'go',
-            filename: 'internal/prompt/system.go',
-            caption: 'Baking default system prompts directly into the compiled Go binary using //go:embed.',
+            filename: 'internal/prompt/builder_snippet.go',
+            caption: 'Combining //go:embed base prompt, runtime OS context, optional AGENTS.md, and repo map.',
             code: `package prompt
 
-import _ "embed"
+import (
+    _ "embed"
+    "errors"
+    "fmt"
+    "os"
+    "path/filepath"
+    "runtime"
+    "strings"
+)
 
 //go:embed system_base.txt
 var baseSystemPrompt string
 
-// BuildSystemPrompt combines the embedded harness rules, optional AGENTS.md,
-// and a compact workspace file tree so turn 1 starts with full orientation.
 func BuildSystemPrompt(repoRoot string) (string, error) {
-    // 1. Start with baseSystemPrompt (inspect before editing, verify with tests)
-    // 2. Check for AGENTS.md in repoRoot; append if present
-    // 3. Append compact repo file tree (skipping .git and .gitignore patterns)
-    return assembled, nil
+    var b strings.Builder
+    b.WriteString(strings.TrimSpace(baseSystemPrompt))
+    fmt.Fprintf(&b, "\\n\\nEnvironment: OS=%s Arch=%s Workspace=%s\\n",
+        runtime.GOOS, runtime.GOARCH, filepath.Base(repoRoot))
+
+    // Optional repository-specific rules (AGENTS.md)
+    agentsData, err := os.ReadFile(filepath.Join(repoRoot, "AGENTS.md"))
+    if err == nil && len(agentsData) > 0 {
+        const maxAgentsBytes = 8 * 1024
+        if len(agentsData) > maxAgentsBytes {
+            agentsData = agentsData[:maxAgentsBytes]
+        }
+        b.WriteString("\\n<project_instructions>\\n")
+        b.Write(agentsData)
+        b.WriteString("\\n</project_instructions>\\n")
+    } else if err != nil && !errors.Is(err, os.ErrNotExist) {
+        return "", fmt.Errorf("read AGENTS.md: %w", err)
+    }
+
+    // Append BuildRepoMap(repoRoot, 120) here...
+    return b.String(), nil
 }`,
           },
           {
@@ -337,19 +578,97 @@ func BuildSystemPrompt(repoRoot string) (string, error) {
             kind: 'go-corner',
             title: 'Why `//go:embed` Rocks for CLI Tools',
             body: [
-              'Remember `import _ "embed"`—that blank import enables the `//go:embed filename` compiler directive. At build time, Go copies `system_base.txt` straight into your executable binary.',
+              'Notice `import _ "embed"`—that blank import enables the `//go:embed filename` compiler directive. At build time, Go copies `system_base.txt` straight into your executable binary.',
               'Your final `anvil` binary remains a **single file** you can copy to `/usr/local/bin/anvil` with no external template folders to lose!',
             ],
           },
         ],
       },
       {
-        id: 'diff-preview',
-        title: '8.2 Showing human-readable diffs before `edit_file` writes',
+        id: 'gitignore-repomap',
+        title: '8.2 Building a `.gitignore`-aware repo map',
         blocks: [
           {
             type: 'prose',
-            text: 'In Part 5, our `[y/N]` prompt asked `"Allow edit_file on parser.go? [y/N]"`. Asking a developer to approve an edit without seeing *what* changes is bad UX. Computing a small context diff between `old_str` and `new_str` (prefixing removed lines with `-` and added lines with `+`) makes approval immediate and trustworthy.',
+            text: 'For **Exercise 8.1**, if you drop an agent cold into a 200-file repository, it wastes 3–4 turns calling `list_files`. Injecting a compact sorted file list in turn 1 eliminates that wasted round-trip—as long as you respect `.gitignore` so you don’t list 10,000 `node_modules` or `.log` files:',
+          },
+          {
+            type: 'code',
+            language: 'go',
+            filename: 'internal/prompt/repomap_snippet.go',
+            caption: 'Parsing simple .gitignore patterns and matching entries during filepath.WalkDir.',
+            code: `func loadIgnorePatterns(root string) []string {
+    patterns := []string{".git", "node_modules", "dist", "vendor"}
+    raw, err := os.ReadFile(filepath.Join(root, ".gitignore"))
+    if err != nil {
+        return patterns // Missing .gitignore is normal
+    }
+    for _, line := range strings.Split(string(raw), "\\n") {
+        line = strings.TrimSpace(line)
+        if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "!") {
+            continue
+        }
+        patterns = append(patterns, strings.TrimSuffix(line, "/"))
+    }
+    return patterns
+}
+
+func isIgnored(rel string, name string, patterns []string) bool {
+    for _, pat := range patterns {
+        if name == pat || rel == pat {
+            return true
+        }
+        if matched, _ := filepath.Match(pat, name); matched {
+            return true
+        }
+        if matched, _ := filepath.Match(pat, rel); matched {
+            return true
+        }
+    }
+    return false
+}`,
+          },
+        ],
+      },
+      {
+        id: 'diff-preview',
+        title: '8.3 Showing color-aware diff previews before `edit_file` writes',
+        blocks: [
+          {
+            type: 'prose',
+            text: 'In Part 5, our `[y/N]` prompt asked `"Allow edit_file ...? [y/N]"`. Asking a developer to approve an edit without seeing *what* changes is bad UX. Because `edit_file` already gives you exact `old_str` and `new_str`, rendering `-` / `+` lines for **Exercise 8.3** is clean and fast—and gating ANSI colors on `os.Stderr.Stat()` keeps piped logs readable:',
+          },
+          {
+            type: 'code',
+            language: 'go',
+            filename: 'internal/sandbox/diff_snippet.go',
+            caption: 'Rendering a human-readable diff preview with terminal-only ANSI colors.',
+            code: `func stderrIsTTY() bool {
+    stat, err := os.Stderr.Stat()
+    return err == nil && (stat.Mode()&os.ModeCharDevice) != 0
+}
+
+func FormatDiffPreview(path, oldStr, newStr string) string {
+    color := stderrIsTTY()
+    var b strings.Builder
+    fmt.Fprintf(&b, "--- %s\\n+++ %s\\n", path, path)
+
+    writeLines := func(prefix, block, ansi string) {
+        if block == "" {
+            return
+        }
+        for _, line := range strings.Split(block, "\\n") {
+            if color {
+                fmt.Fprintf(&b, "%s%s %s\\033[0m\\n", ansi, prefix, line)
+            } else {
+                fmt.Fprintf(&b, "%s %s\\n", prefix, line)
+            }
+        }
+    }
+    writeLines("-", oldStr, "\\033[31m") // Red
+    writeLines("+", newStr, "\\033[32m") // Green
+    return b.String()
+}`,
           },
         ],
       },
@@ -420,15 +739,15 @@ func BuildSystemPrompt(repoRoot string) (string, error) {
     title: 'Deterministic Verification, Replay Mocks & Production Binary',
     subtitle:
       'Test a nondeterministic agent harness deterministically without spending API credits, add `--trace` JSONL debugging logs, and compile your standalone `anvil` binary.',
-    readTimeMinutes: 30,
+    readTimeMinutes: 40,
     artifactBuilt: '`ScriptedProvider` behavioral test suite + `--trace` logger + compiled standalone `anvil` binary',
     refactorFate: 'Completes the full production-grade, model-agnostic coding harness.',
-    goConcepts: ['interface-driven mock testing', 't.TempDir() isolation', 'structured JSONL tracing', 'go build -ldflags'],
+    goConcepts: ['interface-driven mock testing', 't.TempDir() Go module tests', 'nil-safe receivers', 'structured JSONL tracing', 'go build -ldflags'],
     agentConcepts: ['Deterministic replay testing', 'Self-correction loop verification', 'Observability & trace logs'],
     sections: [
       {
         id: 'testing-nondeterministic-agents',
-        title: '9.1 How do you test an agent harness without burning tokens?',
+        title: '9.1 Deterministic E2E testing with `ScriptedProvider` & `t.TempDir()`',
         blocks: [
           {
             type: 'prose',
@@ -436,44 +755,107 @@ func BuildSystemPrompt(repoRoot string) (string, error) {
           },
           {
             type: 'prose',
-            text: 'You simply implement a `ScriptedProvider` in your test file that returns a pre-recorded slice of `provider.Response` turns, and also records every `provider.Request` it received so your test can assert what observations the harness fed back!',
+            text: 'You implement a `ScriptedProvider` in your test file that returns a pre-recorded slice of `provider.Response` turns, and records every `provider.Request` it received so your test can assert what real tool observations the harness fed back:',
           },
           {
             type: 'code',
             language: 'go',
-            filename: 'internal/agent/loop_test.go',
-            caption: 'ScriptedProvider replays deterministic multi-step coding scenarios in milliseconds.',
+            filename: 'internal/agent/e2e_test_snippet.go',
+            caption: 'ScriptedProvider implementing StreamComplete + seeding a real temporary Go module for E2E verification.',
             code: `type ScriptedProvider struct {
     Turns    []provider.Response
     Recorded []provider.Request
     idx      int
 }
 
-func (s *ScriptedProvider) Complete(ctx context.Context, req provider.Request) (provider.Response, error) {
+func (s *ScriptedProvider) StreamComplete(
+    ctx context.Context,
+    req provider.Request,
+    onDelta func(string),
+) (provider.Response, error) {
     s.Recorded = append(s.Recorded, req)
     if s.idx >= len(s.Turns) {
         return provider.Response{}, fmt.Errorf("unexpected turn %d", s.idx)
     }
     resp := s.Turns[s.idx]
     s.idx++
+    if onDelta != nil && resp.Text != "" {
+        onDelta(resp.Text)
+    }
     return resp, nil
-}`,
+}
+
+// Inside TestAgentSelfCorrection(t *testing.T):
+workDir := t.TempDir()
+os.WriteFile(filepath.Join(workDir, "go.mod"), []byte("module scratch\\n\\ngo 1.22\\n"), 0o644)
+os.WriteFile(filepath.Join(workDir, "math.go"), []byte("package scratch\\nfunc Add(a, b int) int { return a - b }\\n"), 0o644)
+os.WriteFile(filepath.Join(workDir, "math_test.go"), []byte("package scratch\\nimport \\"testing\\"\\nfunc TestAdd(t *testing.T) { if Add(2, 3) != 5 { t.Fatal(\\"bad\\") } }\\n"), 0o644)
+
+// Script Turn 1: read_file("math.go")
+// Script Turn 2: run_command("go test ./...")  -> observes real FAIL!
+// Script Turn 3: edit_file("math.go", "a - b", "a + b") + run_command("go test ./...") -> observes real PASS!
+// Script Turn 4: final summary text`,
+          },
+          {
+            type: 'prose',
+            text: 'Notice how powerful that test is: `ScriptedProvider` replays fixed model intents, while `read_file`, `edit_file`, and `run_command("go test ./...")` execute **for real** against `workDir`! If your sandbox or `edit_file` or `run_command` has a bug, the test catches it in under a second.',
           },
         ],
       },
       {
         id: 'trace-logging-and-shipping',
-        title: '9.2 `--trace` observability & building the static binary',
+        title: '9.2 `--trace` JSONL observability & shipping with `-ldflags`',
         blocks: [
           {
             type: 'prose',
-            text: 'When an agent does something surprising in a real repo, guessing why is frustrating. Adding a `--trace trace.jsonl` flag that logs each step, latency, token usage, tool name, and truncated observation lets you inspect the exact sequence afterward.',
+            text: 'For **Exercise 9.2**, adding `-trace trace.jsonl` lets you inspect every turn, latency, token count, and tool call after a run. In Go, a method on a pointer receiver (`*Tracer`) can safely check `if tr == nil { return }`—making disabled tracing a zero-overhead no-op without cluttering `loop.go` with `if tracer != nil` everywhere:',
+          },
+          {
+            type: 'code',
+            language: 'go',
+            filename: 'internal/agent/trace_snippet.go',
+            caption: 'Nil-safe JSONL Tracer struct measuring step duration in milliseconds.',
+            code: `type TraceEvent struct {
+    Timestamp  time.Time      \`json:"ts"\`
+    Step       int            \`json:"step"\`
+    Kind       string         \`json:"kind"\` // "model" | "tool"
+    ToolName   string         \`json:"tool_name,omitempty"\`
+    DurationMs int64          \`json:"duration_ms"\`
+    Usage      provider.Usage \`json:"usage,omitempty"\`
+    Error      string         \`json:"error,omitempty"\`
+}
+
+type Tracer struct {
+    file *os.File
+    enc  *json.Encoder
+}
+
+func (t *Tracer) Log(ev TraceEvent) {
+    if t == nil {
+        return // Zero-overhead when -trace is disabled!
+    }
+    ev.Timestamp = time.Now().UTC()
+    _ = t.enc.Encode(ev)
+}
+
+func (t *Tracer) Close() error {
+    if t == nil || t.file == nil {
+        return nil
+    }
+    return t.file.Close()
+}`,
+          },
+          {
+            type: 'prose',
+            text: 'Finally, for **Exercise 9.3**, declare `var version = "dev"` in `main.go` and inject the release tag at compile time using `-ldflags` (`-s -w` strips debug symbol tables for a smaller binary, and `-X main.version=1.0.0` sets the variable):',
           },
           {
             type: 'code',
             language: 'bash',
-            caption: 'Compile a stripped, standalone binary with embedded version metadata.',
-            code: `go build -ldflags="-s -w -X main.version=1.0.0" -o anvil .
+            caption: 'Verify zero external modules, run race-checked tests, and compile the standalone binary.',
+            code: `go list -m all
+go test -race ./...
+go build -ldflags="-s -w -X main.version=1.0.0" -o anvil .
 ./anvil -version`,
           },
         ],
@@ -485,10 +867,10 @@ func (s *ScriptedProvider) Complete(ctx context.Context, req provider.Request) (
         number: '9.1',
         title: 'Build `ScriptedProvider` & End-to-End Self-Correction Test',
         artifact: 'internal/agent/e2e_test.go',
-        goal: 'Create a temporary Go project in `t.TempDir()` containing a deliberate compile bug, and run the real `agent.Run` loop with a `ScriptedProvider` simulating a 4-turn fix-and-verify cycle.',
+        goal: 'Create a temporary Go project in `t.TempDir()` containing a deliberate compile or logic bug, and run the real `agent.Run` loop with a `ScriptedProvider` simulating a 4-turn fix-and-verify cycle.',
         requirements: [
           'Turn 1: `ScriptedProvider` requests `read_file("math.go")`.',
-          'Turn 2: requests `run_command("go test ./...")` (fails with real compiler error!).',
+          'Turn 2: requests `run_command("go test ./...")` (fails with real test/compiler error!).',
           'Turn 3: requests `edit_file` fixing the bug, then `run_command("go test ./...")` (passes!).',
           'Turn 4: returns final text; assert `Recorded` requests contain the real `exit_code: 0` output and the file on disk actually compiles.',
         ],
